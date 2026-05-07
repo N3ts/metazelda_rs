@@ -1,0 +1,15 @@
+[package]
+name = "metazelda_rs"
+version = "0.1.0"
+edition = "2024"
+description = "Rust port of the dungeon generator library 'metazelda' by Tom Coxon. Implemented by Carsten Lichter."
+readme = "README.md"
+repository = "https://github.com/N3ts/metazelda_rs"
+license = "BSD-3-Clause"
+keywords = ["metazelda", "port", "godot-rust", "procedural generation", "dungeon"]
+categories = ["development-tools"]
+
+[dependencies]
+godot = "0.4.5"
+indexmap = "2.10.0"
+rand = "0.9.2"

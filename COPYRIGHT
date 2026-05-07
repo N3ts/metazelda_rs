@@ -1,0 +1,19 @@
+This repository contains a Rust port of the original Java project by the name of 
+`metazelda` by Tom Coxon.
+
+Upstream work:
+Copyright (c) 2012, Tom Coxon
+
+Rust port and additional modifications:
+Copyright (c) 2026, Carsten Lichter
+
+The upstream license notice is reproduced in the LICENSE file as-is.
+
+Additional Rust-specific modifications and newly written portions are licensed
+under the BSD 3-Clause License as set out in the LICENSE file.
+
+Unless stated otherwise, parts that differ from the original Java implementation,
+including Rust-specific adaptations, refactorings, extensions, and newly added
+code, were written by Carsten Lichter.
+
+This project is not endorsed by Tom Coxon or the original contributors.

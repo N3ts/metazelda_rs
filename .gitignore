@@ -1,3 +1,7 @@
 /debug
 /target
-
+**/*.rs.bk
+**/mutants.out*/
+about.hbs
+about.toml
+deny.toml
