@@ -8,7 +8,7 @@ use godot::{
 };
 
 // Project Modules
-use super::{Debug, Dungeon, Formatter, Rc, RefCell, Result, Weak, room::*, symbol::*};
+use super::{room::*, symbol::*, Debug, Dungeon, Formatter, Rc, RefCell, Result, Weak};
 use crate::utils::rect2i_ext::*;
 
 pub struct MZDungeon {
@@ -194,7 +194,7 @@ impl Dungeon for MZDungeon {
 
         // Unlink and remove references for this parent
         if let Some(parent_rc) = out.0.as_ref() {
-            self.unlink(&parent_rc, &room_rc);
+            self.unlink(parent_rc, &room_rc);
 
             let mut parent = parent_rc.borrow_mut();
             parent.remove_child(room_rc.borrow().get_id());
@@ -203,7 +203,7 @@ impl Dungeon for MZDungeon {
 
         // Remove references for this parents children
         for child in out.1.iter() {
-            self.unlink(&room_rc, &child);
+            self.unlink(&room_rc, child);
 
             child.borrow_mut().set_parent(None);
             room_rc.borrow_mut().remove_child(child.borrow().get_id());
@@ -226,8 +226,8 @@ impl Dungeon for MZDungeon {
         // Analog zur Sicherheitslogik aus link_one_way_conditionally(): beide Rooms müssen
         // im Dungeon enthalten sein.
         assert!(
-            self.rooms.values().any(|r| Rc::ptr_eq(r, &room1))
-                && self.rooms.values().any(|r| Rc::ptr_eq(r, &room2))
+            self.rooms.values().any(|r| Rc::ptr_eq(r, room1))
+                && self.rooms.values().any(|r| Rc::ptr_eq(r, room2))
         );
 
         let id2: usize = room2.borrow().get_id();

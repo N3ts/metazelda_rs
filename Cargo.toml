@@ -1,6 +1,6 @@
 [package]
 name = "metazelda_rs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Rust port of the dungeon generator library 'metazelda' by Tom Coxon. Implemented by Carsten Lichter."
 readme = "README.md"

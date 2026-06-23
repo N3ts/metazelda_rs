@@ -14,10 +14,10 @@ use std::{cell::RefCell, rc::Rc};
 
 // External Crates
 use indexmap::IndexMap;
-use rand::{Rng, rngs::SmallRng};
+use rand::{rngs::SmallRng, Rng};
 
 // Project Modules
-use super::{Dungeon, Symbol, dungeon_constraints::DungeonConstraints};
+use super::{dungeon_constraints::DungeonConstraints, Dungeon, Symbol};
 use crate::utils::new_usize::*;
 
 pub struct CountConstraints {
@@ -168,8 +168,8 @@ impl<D: Dungeon> DungeonConstraints<D> for CountConstraints {
         base: usize,
     ) -> Box<dyn DungeonConstraints<D>> {
         let max_spaces = rng.random_range((self.max_spaces / base)..=self.max_spaces);
-        let max_keys = rng.random_range((self.max_keys / base)..=self.max_spaces);
-        let max_switches = rng.random_range((self.max_switches / base)..=self.max_spaces);
+        let max_keys = rng.random_range((self.max_keys / base)..=self.max_keys);
+        let max_switches = rng.random_range((self.max_switches / base)..=self.max_switches);
         let edge_graphify_probability = rng.random_range(
             (self.edge_graphify_probability / base as f64)..=self.edge_graphify_probability,
         );
