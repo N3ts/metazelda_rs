@@ -1,6 +1,6 @@
 # README
 
-This is a pre-release of version 0.1.1 of `metazeldda_rs`; a reimplementation of Tom Coxon's `metazelda`.
+This is a pre-release of version 0.1.2 of `metazeldda_rs`; a reimplementation of Tom Coxon's `metazelda`.
 
 This project and its README are still a work in progress and are therefore not production ready. Expect potential bugs or panics regarding mutable borrows of `RefCell` objects. Some re-exports may also be faulty, though so far there hasn't been any trouble accessing types that were intended to be accessible.
 `metazeldda_rs` is intended for use in the Godot game engine using [gdext](https://godot-rust.github.io/).

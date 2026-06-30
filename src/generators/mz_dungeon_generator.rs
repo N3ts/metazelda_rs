@@ -84,6 +84,7 @@ where
     generate_goal: bool,
     debug_print: bool,
     debug_warning: bool,
+    debug_verbose: bool,
 }
 
 impl_generic_dungeon_debug!(
@@ -153,7 +154,13 @@ where
     D: Dungeon,
     C: ?Sized + DungeonConstraints<D>,
 {
-    pub fn new(seed: u64, constraints: Box<C>, debug_print: bool, debug_warning: bool) -> Self {
+    pub fn new(
+        seed: u64, 
+        constraints: Box<C>, 
+        debug_print: bool, 
+        debug_warning: bool, 
+        debug_verbose: bool
+    ) -> Self {
         Self {
             rng: SmallRng::seed_from_u64(seed),
             seed,
@@ -164,6 +171,7 @@ where
             generate_goal: true,
             debug_print,
             debug_warning,
+            debug_verbose,
         }
     }
 

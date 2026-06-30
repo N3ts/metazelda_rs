@@ -1,16 +1,26 @@
 pub use godot::global::{godot_error, godot_print, godot_warn};
 
 /// Debugging Trait used alongside dungeon_print!(), dungeon_warn!() and dungeon_err!() macros.
+/// get_debug_verbose() always returns false unless overridden.
 pub trait DungeonDebug {
     fn get_debug_print(&self) -> bool;
     fn get_debug_warning(&self) -> bool;
     fn get_debug_error(&self) -> bool {
         true
     }
+    fn get_debug_verbose(&self) -> bool {
+        false
+    }
 }
 
-/// Macro that implements DungeonDebug trait automatically. insists on the existence of
-/// debug_print:bool and debug_warning: bool fields in Self!
+/// Macro that implements DungeonDebug trait automatically. Requires the following fields defined
+/// in Self:
+///
+/// - debug_print:bool
+/// - debug_warning: bool
+/// - debug_verbose: bool
+///
+/// get_debug_error() is not overriden; uses Trait implementation.
 #[macro_export]
 macro_rules! impl_dungeon_debug {
     ($t:ty) => {
@@ -24,14 +34,23 @@ macro_rules! impl_dungeon_debug {
             fn get_debug_warning(&self) -> bool {
                 self.debug_warning
             }
+
+            #[inline]
+            fn get_debug_verbose(&self) -> bool {
+                self.debug_verbose
+            }
         }
     };
 }
 
-/// Macro that implements DungeonDebug trait automatically. insists on the existence of
-/// "debug_print:bool" and "debug_warning: bool" fields in Self. Therefore the macro can opnly be
-/// called in the same module where the Type is defined.
+/// Macro that implements DungeonDebug trait automatically. Requires the following fields in Self:
+///
+/// - debug_print: bool
+/// - debug_warning: bool
+///
+/// Therefore the macro can opnly be called in the same module where the Type is defined.
 /// eg.:
+///
 /// impl_dungeon_debug!(
 ///    <O, G>
 ///    Type<O, G>
@@ -51,12 +70,17 @@ macro_rules! impl_generic_dungeon_debug {
             {
                 #[inline]
                 fn get_debug_print(&self) -> bool {
-                       self.debug_print
+                    self.debug_print
                 }
 
                 #[inline]
                 fn get_debug_warning(&self) -> bool {
-                       self.debug_warning
+                    self.debug_warning
+                }
+
+                #[inline]
+                fn get_debug_verbose(&self) -> bool {
+                    self.debug_verbose
                 }
             }
         };
