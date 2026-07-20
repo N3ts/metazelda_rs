@@ -117,6 +117,8 @@ impl From<PlacingRoomsFailed> for MZGeneratorError {
 #[derive(Debug)]
 pub enum PlacingBossGoalRoomsFailed {
     NoPotentialGoalRoomFound,
+    NoPotentialBossRoomFound,
+    RoomHasNoParent,
 }
 
 impl Display for PlacingBossGoalRoomsFailed {
@@ -124,6 +126,12 @@ impl Display for PlacingBossGoalRoomsFailed {
         match self {
             Self::NoPotentialGoalRoomFound => {
                 write!(f, "No potential goal room was found in the dungeon!")
+            }
+            Self::NoPotentialBossRoomFound => {
+                write!(f, "No potential boss room was found in the dungeon!")
+            }
+            Self::RoomHasNoParent => {
+                write!(f, "Room has no parent!")
             }
         }
     }

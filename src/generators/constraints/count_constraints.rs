@@ -20,6 +20,10 @@ use rand::{rngs::SmallRng, Rng};
 use super::{dungeon_constraints::DungeonConstraints, Dungeon, Symbol};
 use crate::utils::new_usize::*;
 
+const MIN_SPACES: usize = 3;
+const MIN_KEYS: usize = 0;
+const MIN_SWITCHES: usize = 0;
+
 pub struct CountConstraints {
     max_spaces: usize,
     max_keys: usize,
@@ -40,9 +44,9 @@ impl CountConstraints {
         // Likeliness of failing increases with $[lim(max_keys) max_spaces/max_keys in (0, 1]]
         // and max_spaces being greater in general. Rule of thumb:
         // If $[max_keys >= max_spaces / 2] the generation will definitely fail!
-        let half_spaces: usize = max_spaces / 2;
+        let half_spaces: usize = (max_spaces / 2).max(MIN_SPACES);
         if max_keys >= half_spaces {
-            max_keys = (half_spaces - 1).max(0);
+            max_keys = (half_spaces - 1).max(MIN_KEYS);
         }
         edge_graphify_probability.clamp(0.0, 1.0);
 
@@ -167,9 +171,11 @@ impl<D: Dungeon> DungeonConstraints<D> for CountConstraints {
         rng: &mut SmallRng,
         base: usize,
     ) -> Box<dyn DungeonConstraints<D>> {
-        let max_spaces = rng.random_range((self.max_spaces / base)..=self.max_spaces);
-        let max_keys = rng.random_range((self.max_keys / base)..=self.max_keys);
-        let max_switches = rng.random_range((self.max_switches / base)..=self.max_switches);
+        let base = base.max(1);
+
+        let max_spaces = randomize_value(rng, self.max_spaces, MIN_SPACES, base);
+        let max_keys = randomize_value(rng, self.max_keys, MIN_KEYS, base);
+        let max_switches = randomize_value(rng, self.max_switches, MIN_SWITCHES, base);
         let edge_graphify_probability = rng.random_range(
             (self.edge_graphify_probability / base as f64)..=self.edge_graphify_probability,
         );
@@ -181,4 +187,19 @@ impl<D: Dungeon> DungeonConstraints<D> for CountConstraints {
             edge_graphify_probability,
         ))
     }
+}
+
+fn randomize_value(rng: &mut SmallRng, max: usize, min: usize, base: usize) -> usize {
+    if max == 0 {
+        return 0;
+    }
+    assert!(
+        max >= min,
+        "Maximum {max} must be either 0 or minimum value {min}"
+    );
+
+    let lower = (max / base).max(min);
+    let upper = lower.saturating_add(1).min(max).max(lower);
+
+    rng.random_range(lower..=upper)
 }

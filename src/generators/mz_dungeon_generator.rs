@@ -110,7 +110,11 @@ where
                     attempt += 1;
 
                     if attempt > self.max_retries {
-                        dungeon_err!(&self, "{}\nDungeon generator failed!", e);
+                        let keys = self.constraints.get_max_keys();
+                        let rooms = self.constraints.get_max_rooms();
+                        let switches = self.constraints.get_max_switches();
+                        //panic!("Max attempts reached generating a standard dungeon; Constraints: {keys} keys and {rooms} rooms\n{e}]");
+                        dungeon_err!(&self, "{e}\nConstraints: {rooms} rooms, {keys} keys and {switches} switches.\nDungeon generator failed!");
                         return Err(MZGeneratorError::NoDungeonAvailable.into());
                     }
 
@@ -521,12 +525,10 @@ where
             }
 
             // Create (conditional) links between the boss room, its parent and the goal
-            let parent: Rc<RefCell<Room>> = boss_room
-                .as_ref()
-                .unwrap()
-                .borrow_mut()
-                .get_parent()
-                .unwrap();
+            let Some(parent) = boss_room.as_ref().unwrap().borrow_mut().get_parent()
+            else {
+                return Err(PlacingBossGoalRoomsFailed::RoomHasNoParent.into());
+            };
 
             // No Condition necessary, at the lowest key level
             if new_key_level == 0 {

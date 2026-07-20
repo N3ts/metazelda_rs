@@ -113,6 +113,15 @@ macro_rules! dungeon_err {
         }};
     }
 
+#[macro_export]
+macro_rules! dungeon_verbose_print {
+        ($this:expr, $($arg:tt)*) => {{
+            if $this.get_debug_verbose() {
+                $crate::utils::debug::godot_print!($($arg)*);
+            }
+        }};
+    }
+
 pub use crate::{
     dungeon_err, dungeon_print, dungeon_warn, impl_dungeon_debug, impl_generic_dungeon_debug,
 };
