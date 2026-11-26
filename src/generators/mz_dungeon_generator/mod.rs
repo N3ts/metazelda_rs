@@ -1,3 +1,16 @@
+//! The standard seeded dungeon-generation algorithm.
+//!
+//! [`MZDungeonGenerator`] combines a [`Dungeon`] representation with
+//! [`DungeonConstraints`] to construct a room layout and its progression.
+//!
+//! Generation grows a tree of rooms, places the boss and optional goal,
+//! optionally introduces switch-controlled connections, assigns intensity
+//! values, places keys, and adds connections beyond the initial tree.
+//!
+//! Final checks evaluate the constraints' acceptance rules and the existence
+//! of reverse connections. They do not independently solve the dungeon's
+//! key-and-switch progression.
+
 // Std Libraries
 use std::cell::RefCell;
 use std::cmp::{Ordering, min};
@@ -6,13 +19,16 @@ use std::result::Result;
 
 // External Crates
 use rand::{
-    Rng, SeedableRng,
+    RngExt, SeedableRng,
     distr::{Distribution, weighted::WeightedIndex},
-    rngs::SmallRng,
     seq::SliceRandom,
 };
+use rand_pcg::Pcg64Mcg;
 
 // Project Modules
+#[cfg(test)]
+mod tests;
+
 use super::{
     Debug, Formatter, constraints::DungeonConstraints, dungeon_generator::DungeonGenerator,
     error::*,
@@ -23,67 +39,209 @@ use crate::{
     utils::debug::*,
 };
 
+/// The default maximum number of full generation attempts.
+///
+/// With this value, generation permits up to 20 full attempts.
+/// Room-placement restarts within an attempt are handled separately.
 pub const MAX_RETRIES: i32 = 20;
+
+/// The width of the multiplicative variation applied during intensity growth.
+///
+/// Each application multiplies its incoming intensity by a random factor
+/// calculated as `(1.0 - jitter) / (2.0 + (jitter * random))`, where `random`
+/// lies in `[0.0, 1.0)`.
+///
+/// With this value, the factor lies in `[0.95, 1.05)`.
 pub const INTENSITY_GROWTH_JITTER: f64 = 0.1;
+
+/// The fraction removed from the inherited intensity baseline between key levels.
+///
+/// A level starts from the preceding accumulated maximum multiplied by
+/// `1.0 - ease_off`. With this value, it retains 80% of that maximum.
 pub const INTENSITY_EASE_OFF: f64 = 0.2;
 
+/// Groups weak room references by their assigned key progression level.
+///
+/// Index `0` represents rooms accessible without keys. Higher indices
+/// represent successive key requirements. Buckets are created on demand,
+/// including by methods that query a previously unused level.
+///
+/// This mapping does not own rooms or automatically track later changes
+/// to their conditions.
 struct KeyLevelRoomMapping {
+    /// Room buckets indexed by key level.
     map: Vec<Vec<Weak<RefCell<Room>>>>,
 }
 
 impl KeyLevelRoomMapping {
+    /// Creates an empty mapping with capacity reserved for `max_keys` buckets.
+    ///
+    /// Reserving capacity does not create any level buckets.
     fn new(max_keys: usize) -> Self {
         Self {
             map: Vec::with_capacity(max_keys),
         }
     }
 
+    /// Creates empty buckets as needed to include `key_level`.
     fn resize_to_key_level(&mut self, key_level: usize) {
         if key_level >= self.map.len() {
             self.map.resize_with(key_level + 1, Vec::new);
         }
     }
 
+    /// Returns the number of references stored at `key_level`.
+    ///
+    /// Creates the bucket if absent. Expired weak references are still counted.
     fn len_at(&mut self, key_level: usize) -> usize {
         self.get_rooms_mut(key_level).len()
     }
 
+    /// Returns copies of the weak references stored at `key_level`.
+    ///
+    /// Creates the bucket if absent. Does not remove expired references.
     fn get_rooms(&mut self, key_level: usize) -> Vec<Weak<RefCell<Room>>> {
         self.resize_to_key_level(key_level);
 
         self.map[key_level].clone()
     }
 
+    /// Returns mutable access to the references stored at `key_level`.
+    ///
+    /// Creates the bucket if absent.
     fn get_rooms_mut(&mut self, key_level: usize) -> &mut Vec<Weak<RefCell<Room>>> {
         self.resize_to_key_level(key_level);
 
         &mut self.map[key_level]
     }
 
+    /// Appends a room reference to the specified level, creating buckets as needed.
+    ///
+    /// Does not check for duplicates or validate the room's condition.
     fn add_room(&mut self, key_level: usize, room: Weak<RefCell<Room>>) {
         self.get_rooms_mut(key_level).push(room)
     }
 
+    /// Returns the number of allocated level buckets, including empty buckets.
+    ///
+    /// Despite the method name, the initial key-free level is included.
     fn key_count(&self) -> usize {
         self.map.len()
     }
 }
 
+/// The standard dungeon generator with seeded random selection.
+///
+/// `D` supplies dungeon storage and connection operations.
+/// `C` supplies spatial candidates, counts, placement restrictions, and
+/// acceptance rules. Constraints are owned through a `Box`; `C` may also
+/// be a dynamically dispatched [`DungeonConstraints`] implementation.
+///
+/// # Configuration
+///
+/// Newly constructed generators:
+///
+/// - Permit up to [`MAX_RETRIES`] full generation attempts.
+/// - Reserve a progression key for the boss during room growth.
+/// - Generate a separate goal room beyond the boss.
+/// - Use the supplied constraints, seed, and diagnostic flags.
+///
+/// A positive configured switch count enables placement of one switch.
+/// This implementation does not generate multiple independent switches so far.
+///
+/// # Random state
+///
+/// The random generator is initialized once from the seed. Retries and
+/// subsequent generation calls continue using its current state.
+///
+/// Recreating a generator with the same seed, equivalent constraints, and
+/// the same sequence of operations can reproduce its choices. Repeatedly
+/// calling `generate` on one instance does not restart the seeded sequence.
+///
+/// # Output
+///
+/// Generation replaces the stored dungeon while constructing each new layout.
+/// Previously obtained shared references continue to refer to their earlier
+/// dungeon.
+///
+/// A failed attempt may leave partial output accessible. Check the result of
+/// [`DungeonGenerator::generate`] before treating stored output as complete.
+///
+/// # Diagnostics
+///
+/// Progress messages and warnings follow the supplied flags. Error messages
+/// remain enabled through [`DungeonDebug`]'s default implementation.
+/// The verbose flag is stored and exposed through that trait, but the current
+/// generation algorithm does not use it.
+///
+/// Emitting diagnostics requires an initialized Godot engine.
+///
+/// # Examples
+///
+/// ```no_run
+/// use metazelda_rs::dungeon::{Dungeon, implementations::MZDungeon};
+/// use metazelda_rs::generators::{
+///     DungeonGenerator,
+///     constraints::CountConstraints,
+///     implementations::MZDungeonGenerator,
+/// };
+///
+/// fn example_function() -> Result<(), Box<dyn std::error::Error>> {
+///     let constraints = CountConstraints::new(30, 3, 0, 0.2);
+///     let mut generator = MZDungeonGenerator::<MZDungeon, CountConstraints>::new(
+///         42,
+///         Box::new(constraints),
+///         false,
+///         false,
+///         false,
+///     );
+///
+///     generator.set_max_retries(10);
+///     generator.set_generate_goal(true);
+///     generator.generate()?;
+///     
+///     let dungeon = generator.consume_dungeon()?;
+///     assert_eq!(dungeon.room_count(), 30);
+///     
+///     Ok(())
+/// }
+/// ```
 pub struct MZDungeonGenerator<D, C>
 where
     D: Dungeon,
     C: ?Sized + DungeonConstraints<D>,
 {
-    rng: SmallRng,
+    /// Random state shared by generation stages, retries, and subsequent calls.
+    rng: Pcg64Mcg,
+
+    /// The original seed, retained without resetting the random state.
     #[allow(dead_code)]
     seed: u64,
+
+    /// The current complete or partially generated dungeon, if present.
     dungeon: Option<Rc<RefCell<D>>>,
+
+    /// Owned spatial, count, placement, and acceptance rules.
     constraints: Box<C>,
+
+    /// The maximum number of full generation attempts.
+    ///
+    /// Zero or negative values still permit one initial attempt.
     max_retries: i32,
+
+    /// Whether room growth reserves a progression key for the boss.
     boss_room_locked: bool,
+
+    /// Whether to place a separate goal room beyond the boss.
     generate_goal: bool,
+
+    /// Whether to print progress messages.
     debug_print: bool,
+
+    /// Whether to emit retry warnings.
     debug_warning: bool,
+
+    /// The verbose diagnostic flag exposed through [`DungeonDebug`].
     debug_verbose: bool,
 }
 
@@ -95,41 +253,71 @@ impl_generic_dungeon_debug!(
         C: ?Sized + DungeonConstraints<D>,
 );
 
+/// Generates dungeons and stores output through shared ownership.
+///
+/// Each layout attempt replaces the stored dungeon. Random state and
+/// constraints state persist across retries and subsequent generation calls.
+///
+/// Stored output is not marked separately as complete or incomplete.
+/// Callers must check whether generation succeeded before using it as a
+/// completed dungeon.
 impl<D, C> DungeonGenerator<D> for MZDungeonGenerator<D, C>
 where
     D: Dungeon,
     C: ?Sized + DungeonConstraints<D>,
 {
+    /// Generates a dungeon, retrying returned failures up to the configured limit.
+    ///
+    /// A positive `max_retries` value permits up to that many full attempts,
+    /// including the initial attempt. Zero or a negative value permits only
+    /// the initial attempt. Generation stops as soon as an attempt succeeds.
+    /// Set the limit through [`Self::set_max_retries`]; it defaults to
+    /// [`MAX_RETRIES`]. Room-placement restarts within each attempt are
+    /// handled separately.
+    ///
+    /// Each new layout replaces the stored dungeon. Shared references
+    /// obtained before replacement continue to refer to the earlier dungeon.
+    /// Random state is advanced rather than reset between attempts.
+    ///
+    /// On success, the stored dungeon has passed this generator's placement
+    /// and acceptance checks. Failure may leave partial output accessible
+    /// through [`Self::get_dungeon`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DungeonGeneratorError::MZ`] containing
+    /// [`MZGeneratorError::NoDungeonAvailable`] when the attempt limit is
+    /// exhausted. The final stage-specific failure is logged rather than
+    /// preserved in the returned error.
+    ///
+    /// # Panics
+    ///
+    /// Panics from: constraints, dungeon operations, assertions or conflicting
+    /// `RefCell` borrows that are not caught and do not trigger a retry.
+    ///
+    /// Diagnostic output requires an initialized Godot engine. Error logging
+    /// is enabled even when progress messages and warnings are disabled.
     fn generate(&mut self) -> Result<(), DungeonGeneratorError> {
-        let mut attempt: i32 = 0;
-
-        loop {
-            match self.try_generate() {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    attempt += 1;
-
-                    if attempt > self.max_retries {
-                        let keys = self.constraints.get_max_keys();
-                        let rooms = self.constraints.get_max_rooms();
-                        let switches = self.constraints.get_max_switches();
-                        //panic!("Max attempts reached generating a standard dungeon; Constraints: {keys} keys and {rooms} rooms\n{e}]");
-                        dungeon_err!(&self, "{e}\nConstraints: {rooms} rooms, {keys} keys and {switches} switches.\nDungeon generator failed!");
-                        return Err(MZGeneratorError::NoDungeonAvailable.into());
-                    }
-
-                    dungeon_warn!(
-                        &self,
-                        "{}\nAttempt: {}/{}\nRetrying dungeon generation...",
-                        e,
-                        attempt,
-                        self.max_retries
-                    );
-                }
-            }
-        }
+        self.generate_with_attempt(Self::try_generate, |generator, error| {
+            dungeon_err!(generator, "{}\nDungeon generator failed!", error)
+        })
     }
 
+    /// Returns a cloned strong reference to the currently stored dungeon.
+    ///
+    /// Shares the existing dungeon without copying its data. Changes through
+    /// the returned reference affect the generator's stored dungeon.
+    ///
+    /// Does not check whether generation succeeded. A failed generation call
+    /// may leave partial output that this method returns successfully.
+    ///
+    /// Retaining the returned reference can prevent
+    /// [`Self::consume_dungeon`] from transferring ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DungeonGeneratorError::MZ`] containing
+    /// [`MZGeneratorError::NoDungeonAvailable`] if no dungeon is stored.
     fn get_dungeon(&self) -> Result<Rc<RefCell<D>>, DungeonGeneratorError> {
         self.dungeon
             .as_ref()
@@ -137,6 +325,27 @@ where
             .ok_or_else(|| MZGeneratorError::NoDungeonAvailable.into())
     }
 
+    /// Takes ownership of the stored dungeon without copying it.
+    ///
+    /// Succeeds only when the generator holds the sole strong reference to
+    /// the dungeon's `Rc`. Drop references obtained through
+    /// [`Self::get_dungeon`], including their clones, before calling this method.
+    ///
+    /// References to individual rooms do not by themselves prevent ownership
+    /// transfer, provided they do not retain a strong reference to the dungeon.
+    ///
+    /// On success, leaves the generator without stored output. If other strong
+    /// references prevent transfer, restores the dungeon to the generator.
+    ///
+    /// Does not check whether the stored dungeon came from successful generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DungeonGeneratorError::MZ`] containing
+    /// [`MZGeneratorError::NoDungeonAvailable`] if no dungeon is stored.
+    ///
+    /// Returns [`DungeonGeneratorError::ConsumationFailed`] if other strong
+    /// references to the dungeon remain.
     fn consume_dungeon(&mut self) -> Result<D, DungeonGeneratorError> {
         let rc = self
             .dungeon
@@ -158,15 +367,59 @@ where
     D: Dungeon,
     C: ?Sized + DungeonConstraints<D>,
 {
+    /// Runs full attempts until success or exhaustion, reporting the final failure.
+    ///
+    /// Callbacks separate attempt scheduling from layout construction and logging.
+    fn generate_with_attempt(
+        &mut self,
+        mut generate_attempt: impl FnMut(&mut Self) -> Result<(), MZGeneratorError>,
+        report_error: impl FnOnce(&Self, &MZGeneratorError),
+    ) -> Result<(), DungeonGeneratorError> {
+        let mut attempt: i32 = 1;
+
+        loop {
+            match generate_attempt(self) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if attempt < self.max_retries {
+                        dungeon_warn!(
+                            &self,
+                            "{}\nAttempt: {}/{}\nRetrying dungeon generation...",
+                            e,
+                            attempt,
+                            self.max_retries
+                        );
+                        attempt += 1;
+                    } else {
+                        report_error(self, &e);
+                        return Err(MZGeneratorError::NoDungeonAvailable.into());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Creates a generator with the supplied seed, constraints, and diagnostic flags.
+    ///
+    /// Initializes the random state without generating a dungeon.
+    /// Boss-key reservation and separate goal generation are enabled by default.
+    /// The full generation attempt limit starts at [`MAX_RETRIES`].
+    ///
+    /// `debug_print` enables progress messages, `debug_warning` enables warnings,
+    /// and `debug_verbose` supplies the verbose flag exposed through
+    /// [`DungeonDebug`]. Error logging remains enabled independently of these flags.
+    ///
+    /// Constraints are not validated during construction. Unsupported settings
+    /// may cause generation to fail or panic.
     pub fn new(
-        seed: u64, 
-        constraints: Box<C>, 
-        debug_print: bool, 
-        debug_warning: bool, 
-        debug_verbose: bool
+        seed: u64,
+        constraints: Box<C>,
+        debug_print: bool,
+        debug_warning: bool,
+        debug_verbose: bool,
     ) -> Self {
         Self {
-            rng: SmallRng::seed_from_u64(seed),
+            rng: Pcg64Mcg::seed_from_u64(seed),
             seed,
             dungeon: None,
             constraints,
@@ -179,14 +432,32 @@ where
         }
     }
 
+    /// Replaces the constraints used by subsequent generation calls.
+    ///
+    /// Does not regenerate or clear stored output, reset random state, or change
+    /// the other configuration settings.
     pub fn set_constraints(&mut self, constraints: Box<C>) {
         self.constraints = constraints;
     }
 
+    /// Sets the maximum number of full generation attempts.
+    ///
+    /// Positive values permit up to that many attempts.
+    /// Zero or negative values still permit one initial attempt.
+    ///
+    /// Does not limit room-placement restarts within a full attempt.
+    /// The value is stored without validation.
     pub fn set_max_retries(&mut self, max_retries: i32) {
         self.max_retries = max_retries;
     }
 
+    /// Returns a cloned strong reference to the currently stored dungeon.
+    ///
+    /// Does not check whether generation completed successfully.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MZGeneratorError::NoDungeonAvailable`] if no dungeon is stored.
     fn grab_dungeon(&self) -> Result<Rc<RefCell<D>>, MZGeneratorError> {
         let dungeon = self
             .dungeon
@@ -197,6 +468,11 @@ where
         Ok(dungeon)
     }
 
+    /// Compares rooms by ascending outgoing connection count.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either room is mutably borrowed.
     #[allow(dead_code)]
     fn cmp_edge_count(r1: &Rc<RefCell<Room>>, r2: &Rc<RefCell<Room>>) -> Ordering {
         let c1: usize = r1.borrow().link_count();
@@ -205,6 +481,13 @@ where
         c1.partial_cmp(&c2).unwrap()
     }
 
+    /// Compares rooms by descending intensity using floating-point total ordering.
+    ///
+    /// Used to prefer higher-intensity rooms during key placement.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either room is mutably borrowed.
     fn cmp_intensity(r1: &Rc<RefCell<Room>>, r2: &Rc<RefCell<Room>>) -> Ordering {
         let i1: f64 = r1.borrow().get_intensity();
         let i2: f64 = r2.borrow().get_intensity();
@@ -212,6 +495,18 @@ where
         i2.total_cmp(&i1)
     }
 
+    /// Selects a room with an adjacent location not yet occupied in the dungeon.
+    ///
+    /// Shuffles the supplied room references, skips expired references, and
+    /// returns the first room with an available adjacency candidate.
+    /// Adjacency weights are not considered during this check.
+    ///
+    /// Returns `None` if no dungeon is stored or no suitable room is found.
+    ///
+    /// # Panics
+    ///
+    /// Panics on conflicting room or dungeon borrows. Constraint queries may
+    /// also panic.
     fn choose_room_with_free_edge(
         &mut self,
         mut rooms: Vec<Weak<RefCell<Room>>>,
@@ -237,6 +532,20 @@ where
         None
     }
 
+    /// Selects an unoccupied adjacent room ID using the constraints' weights.
+    ///
+    /// Shuffles candidates before weighted selection. Selected IDs already
+    /// present in the dungeon are removed from consideration before retrying.
+    /// Does not create a room or connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no dungeon is stored, a weighted distribution
+    /// cannot be constructed, or no unoccupied candidate can be selected.
+    ///
+    /// # Panics
+    ///
+    /// Panics on conflicting borrows or failures within constraint queries.
     fn choose_free_edge(
         &mut self,
         room: Rc<RefCell<Room>>,
@@ -263,6 +572,20 @@ where
         Err(MZGeneratorError::NoFreeEdgeAvailable)
     }
 
+    /// Creates a randomly selected entrance and registers it at key level zero.
+    ///
+    /// The entrance has the start marker, no parent, and an unrestricted condition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no dungeon is stored or the entrance cannot be
+    /// retrieved after insertion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no entrance candidates exist, room coordinates are empty,
+    /// or required borrows conflict. Constraint and dungeon operations may
+    /// also panic.
     fn init_entrance_room(
         &mut self,
         levels: &mut KeyLevelRoomMapping,
@@ -289,6 +612,11 @@ where
         Ok(())
     }
 
+    /// Returns whether room growth should advance to the next key level.
+    ///
+    /// Requires the current level to have reached `target_rooms_per_lock` and
+    /// another key to be available. When boss-key reservation is enabled,
+    /// excludes the final configured key from ordinary room growth.
     fn should_add_new_lock(
         &self,
         key_level: usize,
@@ -306,6 +634,25 @@ where
         num_rooms >= target_rooms_per_lock && key_level < usable_keys
     }
 
+    /// Grows the room tree until the configured room count is reached.
+    ///
+    /// Advances key levels according to `rooms_per_lock`. When no new lock
+    /// is being introduced, usually searches the current level for a parent;
+    /// otherwise falls back to searching the whole dungeon.
+    ///
+    /// Each added room receives a parent, a matching child reference,
+    /// bidirectional connections, and a bucket entry for its key level.
+    /// Connections use the current key requirement where needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dungeon is unavailable, no parent has room for
+    /// expansion, or selecting a free adjacent location fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics on expired references assumed to be valid, empty room coordinates,
+    /// conflicting borrows, or failures within constraint and dungeon operations.
     fn place_rooms(
         &mut self,
         levels: &mut KeyLevelRoomMapping,
@@ -380,6 +727,27 @@ where
         Ok(())
     }
 
+    /// Selects and marks the boss room and optional goal room.
+    ///
+    /// Starts from itemless hierarchy leaves with parents. With separate goal
+    /// generation enabled, the selected leaf becomes the goal and its parent
+    /// becomes the boss. Otherwise, the selected leaf becomes the boss.
+    ///
+    /// Applies placement checks and, when necessary, moves the selected rooms
+    /// to the final key level, updates their conditions, and adjusts connections.
+    ///
+    /// Selection also checks whether the candidate leaf can accommodate the
+    /// boss symbol, including when that leaf will become a separate goal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no dungeon is stored or no placement candidate exists.
+    ///
+    /// # Panics
+    ///
+    /// Panics on missing hierarchy references assumed to exist, expired room
+    /// references, conflicting borrows, or failures in constraint and dungeon
+    /// operations.
     fn place_boss_goal_rooms(
         &mut self,
         levels: &mut KeyLevelRoomMapping,
@@ -525,8 +893,7 @@ where
             }
 
             // Create (conditional) links between the boss room, its parent and the goal
-            let Some(parent) = boss_room.as_ref().unwrap().borrow_mut().get_parent()
-            else {
+            let Some(parent) = boss_room.as_ref().unwrap().borrow_mut().get_parent() else {
                 return Err(PlacingBossGoalRoomsFailed::RoomHasNoParent.into());
             };
 
@@ -551,6 +918,14 @@ where
         Ok(())
     }
 
+    /// Removes a room and all its hierarchy descendants from a candidate list.
+    ///
+    /// Matches references by pointer identity. Does not remove rooms from the
+    /// dungeon or modify their relationships. Assumes an acyclic hierarchy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a room is mutably borrowed while its children are read.
     fn remove_descendants_from_list(
         &mut self,
         rooms: &mut Vec<Rc<RefCell<Room>>>,
@@ -566,6 +941,13 @@ where
         }
     }
 
+    /// Removes rooms marked as boss or goal from a candidate list.
+    ///
+    /// Does not modify the dungeon or the rooms themselves.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a candidate room is mutably borrowed.
     fn remove_boss_and_goal_from_list(&mut self, rooms: &mut Vec<Rc<RefCell<Room>>>) {
         rooms.retain(|r| {
             let room = r.borrow();
@@ -574,6 +956,15 @@ where
         });
     }
 
+    /// Combines `cond` with the conditions of a room and all its descendants.
+    ///
+    /// Traverses the generation hierarchy without changing edge requirements.
+    /// Assumes an acyclic hierarchy.
+    ///
+    /// # Panics
+    ///
+    /// Panics on conflicting borrows or incompatible condition combinations,
+    /// according to [`Condition::and_other`].
     fn add_precond(&self, room: &Rc<RefCell<Room>>, cond: Condition) {
         let new_cond: Condition = room.borrow().get_precond().and_other(cond);
         room.borrow_mut().set_precond(new_cond);
@@ -584,6 +975,24 @@ where
         }
     }
 
+    /// Adds switch requirements to eligible connections below a hierarchy room.
+    ///
+    /// An unrestricted child connection has a three-in-four chance of receiving
+    /// the selected switch requirement in both directions. The requirement is
+    /// propagated to the child and its descendants.
+    ///
+    /// Otherwise, searches farther down that child's branch. With `given_state`
+    /// set to `Either`, chooses the initial state randomly and alternates states
+    /// between immediate child branches. A supplied `On` or `Off` state is
+    /// preserved during recursive searches.
+    ///
+    /// Returns whether at least one connection was locked.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dungeon or a referenced room is absent, borrows conflict,
+    /// or condition propagation encounters incompatible requirements.
+    /// Assumes an acyclic hierarchy.
     fn switch_lock_child_rooms(
         &mut self,
         room: Rc<RefCell<Room>>,
@@ -636,9 +1045,20 @@ where
         any_locks
     }
 
-    /// Creates a Vector with the goal room as the first element, followed by every preceding
-    /// parent room up to the goal. The reverse sequence of this vector represents the path from
-    /// start to goal and with it the solution to the dungeon.
+    /// Returns the parent-chain route from the goal or boss toward the hierarchy root.
+    ///
+    /// Starts at the goal when separate goal generation is enabled, otherwise
+    /// at the boss. The endpoint is first and the root is last.
+    /// Returns an empty vector if the selected endpoint is absent.
+    ///
+    /// This is technically a hierarchy route, not a complete solution accounting for
+    /// key collection, switch operation, or additional connections. The function name
+    /// is based on the method of the same name from the original Java library.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no dungeon is stored or required borrows conflict.
+    /// Assumes an acyclic parent hierarchy.
     fn get_solution_path(&self) -> Vec<Rc<RefCell<Room>>> {
         let dungeon: &Rc<RefCell<D>> = self.dungeon.as_ref().unwrap();
         let mut solution: Vec<Rc<RefCell<Room>>> = Vec::new();
@@ -656,6 +1076,27 @@ where
         solution
     }
 
+    /// Places one switch and at least one switch-controlled connection.
+    ///
+    /// Returns immediately when the configured switch count is zero.
+    /// Any positive count currently enables placement of one switch.
+    ///
+    /// Selects a branching room on the goal-or-boss parent chain, then searches
+    /// outside that room's subtree for an eligible switch location.
+    /// The branch root's condition must imply the switch room's condition.
+    ///
+    /// Tries up to ten local permutations. Failure to find a branch root returns
+    /// immediately rather than using the remaining local attempts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dungeon is unavailable, no branch root is found,
+    /// or the local attempt limit is exhausted.
+    ///
+    /// # Panics
+    ///
+    /// Panics on invalid references, conflicting borrows, or failures while
+    /// assigning switch requirements.
     fn place_switches(&mut self) -> Result<(), MZGeneratorError> {
         if self.constraints.get_max_switches() == 0 {
             return Ok(());
@@ -666,6 +1107,7 @@ where
         let mut solution: Vec<Rc<RefCell<Room>>> = self.get_solution_path();
         dungeon_print!(&self, "Solution path length: {}", solution.len());
 
+        /// The maximum number of local switch-placement attempts.
         const ATTEMPTS: usize = 10;
         for attempt in 0..ATTEMPTS {
             // Shuffle rooms and solution path for randomized effect
@@ -739,7 +1181,27 @@ where
         Err(PlacingSwitchesFailed::UsedUpAttempts { attempts: ATTEMPTS }.into())
     }
 
-    // Turn the generated Tree of rooms into a graph, by adding more edges between rooms
+    /// Adds bidirectional connections beyond the initial generation tree.
+    ///
+    /// Considers existing adjacent rooms using unrestricted key-level adjacency.
+    /// Skips boss rooms, goal rooms, and existing outgoing connections.
+    ///
+    /// Equivalent conditions allow unrestricted connections subject to the
+    /// configured probability. Conditions separated by one symbol allow a
+    /// connection requiring that symbol. Switch-state differences bypass the
+    /// probability check.
+    ///
+    /// Parent-child relationships remain unchanged. A candidate pair may be
+    /// considered again from the opposite direction if no connection was added.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no dungeon is stored.
+    ///
+    /// # Panics
+    ///
+    /// Panics on expired room references, conflicting borrows, or failures
+    /// within constraint and dungeon operations.
     fn graphify(&mut self) -> Result<(), MZGeneratorError> {
         let dungeon: Rc<RefCell<D>> = self.grab_dungeon()?;
         let rooms: Vec<Rc<RefCell<Room>>> = dungeon
@@ -828,6 +1290,24 @@ where
         Ok(())
     }
 
+    /// Places one progression key in each level preceding the final level.
+    ///
+    /// Key value `n` is placed in bucket `n`, before the region requiring it.
+    /// Shuffles candidates, then sorts by descending intensity to prefer
+    /// higher-intensity eligible rooms while randomizing ties.
+    ///
+    /// A room must be itemless and approved by the item-placement constraint.
+    /// Does not fall back to an earlier key level if placement fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MZGeneratorError::PlacingKeysFailed`] if a level has no
+    /// eligible room.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the mapping has no level buckets, a room reference has expired,
+    /// borrows conflict, or an item-placement query panics.
     fn place_keys(&mut self, levels: &mut KeyLevelRoomMapping) -> Result<(), MZGeneratorError> {
         // Place one key per key level
         for key in 0..levels.key_count() - 1 {
@@ -872,6 +1352,18 @@ where
         Ok(())
     }
 
+    /// Assigns intensity recursively within an accessible hierarchy branch.
+    ///
+    /// Applies multiplicative jitter to the incoming intensity. Descends into
+    /// children whose conditions are implied by the current room's condition,
+    /// passing the adjusted intensity plus one.
+    ///
+    /// Returns the highest assigned intensity in the visited branch.
+    /// Assumes an acyclic hierarchy.
+    ///
+    /// # Panics
+    ///
+    /// Panics on conflicting room borrows.
     fn apply_intensity(&mut self, room: Rc<RefCell<Room>>, mut intensity: f64) -> f64 {
         // Multiply intensity with growth jitter formula, and set it as rooms intensity value:
         intensity *= 1.0 - INTENSITY_GROWTH_JITTER * 0.5
@@ -899,8 +1391,18 @@ where
         max_intensity
     }
 
-    /// Normalizes intensity within [0.0, 1.0), as to keep every rooms intensity value (and_other
-    /// than the boss room) below 1.0
+    /// Rescales room intensities so that the positive maximum becomes `0.99`.
+    ///
+    /// Divides each intensity by the maximum and multiplies by `0.99`.
+    /// Boss and goal overrides are applied later by [`Self::compute_intensity`].
+    ///
+    /// Assumes finite, nonnegative values with a positive maximum.
+    /// A zero maximum is not handled separately and can produce `NaN`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no dungeon is stored, a room reference has expired, or borrows
+    /// conflict.
     fn normalize_intensity(&self) {
         let dungeon = self.dungeon.as_ref().unwrap().borrow();
         let mut max_intensity: f64 = 0.0;
@@ -918,6 +1420,19 @@ where
         }
     }
 
+    /// Computes intensity across key levels, then applies boss and goal overrides.
+    ///
+    /// Starts each level from the accumulated previous maximum reduced by
+    /// [`INTENSITY_EASE_OFF`]. Begins recursive assignment at rooms whose parents
+    /// do not imply their access conditions, or at parentless rooms.
+    ///
+    /// Normalizes assigned intensities, sets the boss to `1.0`, and sets a
+    /// separate goal to `0.0` when present.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dungeon or boss is absent, room references have expired,
+    /// or required borrows conflict.
     fn compute_intensity(&mut self, levels: &mut KeyLevelRoomMapping) {
         let mut next_level_base_intensity: f64 = 0.0;
 
@@ -972,6 +1487,23 @@ where
         }
     }
 
+    /// Checks final acceptance rules and the existence of reverse connections.
+    ///
+    /// Runs the constraints' acceptance check first. Then verifies that every
+    /// outgoing edge has an edge back from its destination.
+    ///
+    /// Does not compare requirements on reverse edges or independently verify
+    /// key-and-switch solvability.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no dungeon is stored, the constraints reject it,
+    /// or a reverse connection is missing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an edge targets a missing room, room references have expired,
+    /// borrows conflict, or the acceptance callback panics.
     fn check_acceptable(&self) -> Result<(), MZGeneratorError> {
         let dungeon: &Rc<RefCell<D>> = &self.grab_dungeon()?;
 
@@ -1003,6 +1535,33 @@ where
         Ok(())
     }
 
+    /// Performs one full generation attempt, including local room-layout restarts.
+    ///
+    /// Creates a fresh dungeon and entrance, then grows the room tree.
+    /// If room growth fails, reduces the rooms-per-lock target using
+    /// `target * max_keys / (max_keys + 1)` and starts another layout.
+    /// Random state and constraints state persist across these restarts.
+    ///
+    /// After room placement succeeds:
+    ///
+    /// 1. Places the boss and optional goal.
+    /// 2. Places the optional switch and controlled connections.
+    /// 3. Computes room intensities.
+    /// 4. Places progression keys.
+    /// 5. Verifies that the generated key count matches the configured count.
+    /// 6. Adds connections beyond the initial tree.
+    /// 7. Performs final acceptance and reverse-connection checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns stage-specific errors, including
+    /// [`PlacingRoomsFailed::RoomsPerLockZero`] when the adjusted room-growth
+    /// target reaches zero. Failed stages may leave partial output stored.
+    ///
+    /// # Panics
+    ///
+    /// Does not catch panics from generation stages, callbacks, or conflicting
+    /// borrows. Count arithmetic can panic on overflow when checks are enabled.
     fn try_generate(&mut self) -> Result<(), MZGeneratorError> {
         let mut levels: KeyLevelRoomMapping;
         let mut rooms_per_lock: usize = {
@@ -1079,23 +1638,47 @@ where
         Ok(())
     }
 
+    /// Returns whether room growth reserves a progression key for the boss.
+    ///
+    /// This reports the configuration flag, not the state of a generated
+    /// boss connection.
     pub fn is_boss_room_locked(&self) -> bool {
         self.boss_room_locked
     }
 
+    /// Sets whether room growth reserves a progression key for the boss.
+    ///
+    /// When enabled and keys are configured, room growth leaves the final key
+    /// available for boss progression.
+    ///
+    /// Disabling this setting removes that reservation; it does not guarantee
+    /// that the eventual boss connection has no key requirement.
+    ///
+    /// Does not modify an existing dungeon.
     pub fn set_boss_room_locked(&mut self, boss_room_locked: bool) {
         self.boss_room_locked = boss_room_locked;
     }
 
+    /// Returns whether generation is configured to place a separate goal room.
     pub fn is_generate_goal(&self) -> bool {
         self.generate_goal
     }
 
+    /// Sets whether generation places a separate goal room beyond the boss.
+    ///
+    /// When disabled, the boss room serves as the endpoint used when identifying
+    /// the main hierarchy route.
+    ///
+    /// Does not modify an existing dungeon.
     pub fn set_generate_goal(&mut self, generate_goal: bool) {
         self.generate_goal = generate_goal;
     }
 }
 
+/// WIP: Formats a fixed message indicating that generator diagnostics are incomplete.
+///
+/// Does not inspect or display the seed, configuration, random state,
+/// or stored dungeon.
 impl<D, C> Debug for MZDungeonGenerator<D, C>
 where
     D: Dungeon,
@@ -1104,7 +1687,7 @@ where
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "MZDungeonGenerator: Debug not fully implemented, chekc source code"
+            "MZDungeonGenerator: Debug not fully implemented, check source code"
         )
     }
 }

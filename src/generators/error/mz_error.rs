@@ -1,3 +1,12 @@
+//! Errors describing failures in the standard dungeon generator.
+//!
+//! [`MZGeneratorError`] groups errors from room placement, progression,
+//! weighted selection, and final validation. Stage-specific enums provide
+//! additional details.
+//!
+//! Conversion implementations wrap these errors in [`MZGeneratorError`]
+//! and [`DungeonGeneratorError`] without changing their contents.
+
 // Godot Libraries
 use rand::seq::WeightError;
 
@@ -7,22 +16,96 @@ use super::DungeonGeneratorError;
 // Project Crates
 use super::{Debug, Display, Formatter, Result};
 
-/// Error Type for MZDungeonGenerator
+/// An error from standard dungeon generation or access to its stored output.
+///
+/// Stage-specific variants contain details about the operation that failed.
+/// Generation may retry these failures before returning an error to the caller.
+///
+/// Contained errors are available by matching variants. This type does not
+/// expose them through [`std::error::Error::source`].
+///
+/// # Examples
+///
+/// ```
+/// use metazelda_rs::generators::error::{
+///     DungeonGeneratorError, MZGeneratorError, PlacingRoomsFailed,
+/// };
+///
+/// let error: MZGeneratorError =
+///     PlacingRoomsFailed::NopotentialParentFound.into();
+///
+/// assert!(matches!(
+///     error,
+///     MZGeneratorError::PlacingRoomsFailed(
+///         PlacingRoomsFailed::NopotentialParentFound
+///     )
+/// ));
+///
+/// let wrapped: DungeonGeneratorError = error.into();
+/// assert!(matches!(wrapped, DungeonGeneratorError::MZ(_)));
+/// ```
 #[derive(Debug)]
 pub enum MZGeneratorError {
+    /// No dungeon is available for the requested operation, or generation
+    /// has exhausted its retry limit.
+    ///
+    /// This variant does not establish that the generator's stored output
+    /// is empty; a failed attempt may leave partial output.
     NoDungeonAvailable,
+
+    /// No unoccupied adjacent room could be selected for expansion.
     NoFreeEdgeAvailable,
+
+    /// A weighted distribution could not be constructed from candidate weights.
     EdgeSelectionFailed(WeightError),
+
+    /// No entrance candidates were supplied.
+    ///
+    /// Currently not returned by the standard generator: an empty entrance
+    /// candidate list triggers an assertion instead.
     NoEntriesFound,
-    InitEntranceFailed { id: usize },
+
+    /// The entrance room could not be retrieved after insertion.
+    InitEntranceFailed {
+        /// The ID selected for the entrance.
+        id: usize,
+    },
+
+    /// Room placement could not continue.
     PlacingRoomsFailed(PlacingRoomsFailed),
+
+    /// No suitable boss and optional goal placement could be selected.
     PlacingBossGoalRoomsFailed(PlacingBossGoalRoomsFailed),
+
+    /// The switch or its controlled connections could not be placed.
     PlacingSwitchesFailed(PlacingSwitchesFailed),
-    PlacingKeysFailed { key_level: usize, room_count: usize },
-    KeyCountNotEqualToMaxKeys { key_count: usize, max_keys: usize },
+
+    /// No eligible room was available for a progression key.
+    PlacingKeysFailed {
+        /// The zero-based key value being placed.
+        ///
+        /// Placement candidates belong to this key level so that the key
+        /// can be obtained before entering the next level.
+        key_level: usize,
+
+        /// The number of rooms considered at that level before eligibility checks.
+        room_count: usize,
+    },
+
+    /// The generated key count differs from the configured count.
+    KeyCountNotEqualToMaxKeys {
+        /// The number of generated key progression stages beyond the initial level.
+        key_count: usize,
+
+        /// The key count requested by the constraints.
+        max_keys: usize,
+    },
+
+    /// Final acceptance or reverse-connection validation failed.
     AcceptabilityCheckFailed(AcceptabilityCheckFailed),
 }
 
+/// Formats the failure with stage-specific context and available details.
 impl Display for MZGeneratorError {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
@@ -71,27 +154,40 @@ impl Display for MZGeneratorError {
     }
 }
 
+/// Implements the standard error interface without exposing contained errors
+/// through `source()`.
 impl std::error::Error for MZGeneratorError {}
 
+/// Wraps a standard-generator error in [`DungeonGeneratorError::MZ`].
 impl From<MZGeneratorError> for DungeonGeneratorError {
     fn from(e: MZGeneratorError) -> Self {
         DungeonGeneratorError::MZ(e)
     }
 }
 
+/// Wraps a weighted-selection error in [`MZGeneratorError::EdgeSelectionFailed`].
 impl From<WeightError> for MZGeneratorError {
     fn from(e: WeightError) -> Self {
         MZGeneratorError::EdgeSelectionFailed(e)
     }
 }
 
-/// Error implementation for failinf to place rooms in a dungeon:
+/// A failure while growing the dungeon's room layout.
 #[derive(Debug)]
 pub enum PlacingRoomsFailed {
+    /// Adjusting the target number of rooms per lock reduced it to zero.
+    ///
+    /// The room-placement strategy cannot continue with that target.
     RoomsPerLockZero,
+
+    /// No existing room had an available adjacent location for expansion.
     NopotentialParentFound,
 }
 
+/// Formats the reason room placement could not continue.
+///
+/// The message for `RoomsPerLockZero` suggests disabling boss locking,
+/// although the variant itself only establishes that the target reached zero.
 impl Display for PlacingRoomsFailed {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
@@ -105,22 +201,33 @@ impl Display for PlacingRoomsFailed {
     }
 }
 
+/// Implements the standard error interface with no underlying source.
 impl std::error::Error for PlacingRoomsFailed {}
 
+/// Wraps a room-placement failure in [`MZGeneratorError::PlacingRoomsFailed`].
 impl From<PlacingRoomsFailed> for MZGeneratorError {
     fn from(e: PlacingRoomsFailed) -> Self {
         MZGeneratorError::PlacingRoomsFailed(e)
     }
 }
 
-/// Error implementation for failin to place boss or goal rooms in a dungeon:
+/// A failure while selecting rooms for the boss and optional goal.
 #[derive(Debug)]
 pub enum PlacingBossGoalRoomsFailed {
+    /// No room satisfied the placement requirements.
+    ///
+    /// With goal generation enabled, selection requires a suitable goal
+    /// room and its boss-room parent. Otherwise, selection requires a
+    /// suitable boss room.
     NoPotentialGoalRoomFound,
     NoPotentialBossRoomFound,
     RoomHasNoParent,
 }
 
+/// Formats the boss or goal placement failure.
+///
+/// The current message refers to a goal room even when separate goal
+/// generation is disabled.
 impl Display for PlacingBossGoalRoomsFailed {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
@@ -137,21 +244,44 @@ impl Display for PlacingBossGoalRoomsFailed {
     }
 }
 
+/// Implements the standard error interface with no underlying source.
 impl std::error::Error for PlacingBossGoalRoomsFailed {}
 
+/// Wraps a boss or goal placement failure in
+/// [`MZGeneratorError::PlacingBossGoalRoomsFailed`].
 impl From<PlacingBossGoalRoomsFailed> for MZGeneratorError {
     fn from(e: PlacingBossGoalRoomsFailed) -> Self {
         MZGeneratorError::PlacingBossGoalRoomsFailed(e)
     }
 }
 
-/// Error implementation for failin to switches and their lock in a dungeon:
+/// A failure while placing a switch and switch-controlled connections.
 #[derive(Debug)]
 pub enum PlacingSwitchesFailed {
-    NoBranchRootSet { attempt: usize, attempts: usize },
-    UsedUpAttempts { attempts: usize },
+    /// No suitable branching room was found on the parent-chain route
+    /// from the goal or boss toward the entrance.
+    ///
+    /// The standard generator returns this error immediately when no branch
+    /// root is found, rather than completing the remaining local attempts.
+    NoBranchRootSet {
+        /// The one-based local attempt number.
+        attempt: usize,
+
+        /// The configured local attempt limit for switch placement.
+        attempts: usize,
+    },
+
+    /// The local switch-placement attempt limit was exhausted.
+    UsedUpAttempts {
+        /// The number of local attempts permitted.
+        attempts: usize,
+    },
 }
 
+/// Formats the switch-placement failure and its local attempt information.
+///
+/// The current message for `NoBranchRootSet` refers to a goal room,
+/// although the failure concerns selection of a branching room.
 impl Display for PlacingSwitchesFailed {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
@@ -171,21 +301,41 @@ impl Display for PlacingSwitchesFailed {
     }
 }
 
+/// Implements the standard error interface with no underlying source.
 impl std::error::Error for PlacingSwitchesFailed {}
 
+/// Wraps a switch-placement failure in [`MZGeneratorError::PlacingSwitchesFailed`].
 impl From<PlacingSwitchesFailed> for MZGeneratorError {
     fn from(e: PlacingSwitchesFailed) -> Self {
         MZGeneratorError::PlacingSwitchesFailed(e)
     }
 }
 
-/// Error implementation for failing the acceptability check for the dungeon parameters
+/// A failure during final constraint or reverse-connection checks.
+///
+/// These checks do not independently solve the dungeon's key-and-switch
+/// progression.
 #[derive(Debug)]
 pub enum AcceptabilityCheckFailed {
+    /// The constraints rejected the assembled dungeon.
+    ///
+    /// The optional string supplies additional diagnostic information.
+    /// The standard generator currently supplies `None`.
     ConstraintCheckFailed(Option<String>),
-    MissingBackEdge { room_id: usize, neighbor_id: usize },
+
+    /// A directed connection has no corresponding reverse connection.
+    MissingBackEdge {
+        /// The source room of the existing forward connection.
+        room_id: usize,
+
+        /// The destination room that lacks a connection back to the source.
+        neighbor_id: usize,
+    },
 }
 
+/// Formats the rejected constraint check or missing reverse connection.
+///
+/// Includes the optional constraint message when supplied.
 impl Display for AcceptabilityCheckFailed {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
@@ -205,8 +355,10 @@ impl Display for AcceptabilityCheckFailed {
     }
 }
 
+/// Implements the standard error interface with no underlying source.
 impl std::error::Error for AcceptabilityCheckFailed {}
 
+/// Wraps an acceptance failure in [`MZGeneratorError::AcceptabilityCheckFailed`].
 impl From<AcceptabilityCheckFailed> for MZGeneratorError {
     fn from(e: AcceptabilityCheckFailed) -> Self {
         MZGeneratorError::AcceptabilityCheckFailed(e)
